@@ -1,8 +1,7 @@
 using System.Collections.ObjectModel;
-using System.ComponentModel;
-using System.Runtime.CompilerServices;
+using System.Text;
 using System.Windows;
-using System.Windows.Data;
+using System.Windows.Input;
 using System.Windows.Threading;
 using DeviceManagerLite.Infrastructure;
 using DeviceManagerLite.Models;
@@ -10,74 +9,83 @@ using DeviceManagerLite.Services;
 
 namespace DeviceManagerLite.ViewModels;
 
-public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
+public sealed class MainViewModel : ObservableObject, IDisposable
 {
+    // Display order of the category sections. Unknown categories go last.
+    private static readonly string[] CategoryOrder =
+    {
+        "USB", "Display", "Monitor", "Network", "Bluetooth", "Audio", "Input", "Camera",
+        "Printer", "Storage", "System", "Ports", "Battery", "Computer", "Other"
+    };
+
     private readonly DeviceDiscoveryService _discovery = new();
     private readonly DeviceControlService _control = new();
     private readonly DeviceMonitorService _monitor = new();
+    private readonly IDialogService _dialogs;
+    private readonly AppSettings _settings;
     private readonly DispatcherTimer _refreshTimer;
+
+    private readonly Dictionary<string, DeviceModel> _byId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CategoryRow> _headers = new(StringComparer.OrdinalIgnoreCase);
+    private List<DeviceModel> _all = new();
+
     private bool _isRefreshing;
+    private bool _refreshPending;
+    private int _operations;
+    private bool _suppressRebuild;
+    private int _visibleCount;
+
     private string _searchText = "";
-    private string _selectedCategory = "All";
-    private string _statusMessage = "Starting device discovery...";
-    private DeviceModel? _selectedDevice;
+    private string _statusFilter = "All";
+    private string _statusMessage = "Starting device discovery\u2026";
     private bool _showProtectedDevices;
-    private bool _isDarkMode;
 
-    public ObservableCollection<DeviceModel> Devices { get; } = new();
-    public ICollectionView FilteredDevices { get; }
-    public ObservableCollection<string> Categories { get; } =
-        new(new[] { "All", "USB", "Display", "Monitor", "Network", "Bluetooth",
-                    "Audio", "Input", "Camera", "Printer", "Storage", "System",
-                    "Ports", "Battery", "Computer", "Other" });
+    /// <summary>
+    /// One flat list holding CategoryRow and DeviceModel items. The view picks a template per type.
+    /// A flat list lets WPF virtualise it, which keeps scrolling smooth even with hundreds of devices.
+    /// </summary>
+    public ObservableCollection<object> Rows { get; } = new();
 
-    public RelayCommand RefreshCommand { get; }
-    public RelayCommand EnableSelectedCommand { get; }
-    public RelayCommand DisableSelectedCommand { get; }
-    public RelayCommand EnableCategoryCommand { get; }
-    public RelayCommand DisableCategoryCommand { get; }
-    public RelayCommand ToggleProtectedCommand { get; }
-    public RelayCommand ToggleThemeCommand { get; }
+    public ICommand RefreshCommand { get; }
+    public ICommand ToggleDeviceCommand { get; }
+    public ICommand ToggleCategoryCommand { get; }
+    public ICommand ToggleProtectedCommand { get; }
+    public ICommand ToggleThemeCommand { get; }
+    public ICommand ToggleExpandAllCommand { get; }
 
-    public MainViewModel()
+    public MainViewModel(IDialogService dialogs, AppSettings settings)
     {
-        FilteredDevices = CollectionViewSource.GetDefaultView(Devices);
-        FilteredDevices.Filter = FilterDevice;
+        _dialogs = dialogs;
+        _settings = settings;
+        _showProtectedDevices = settings.ShowProtectedDevices;
 
-        RefreshCommand = new RelayCommand(async _ => await RefreshAsync(), _ => !IsRefreshing);
-        EnableSelectedCommand = new RelayCommand(async p => await SetDeviceAsync(p as DeviceModel, true),
-            p => p is DeviceModel d && !d.IsBusy && !d.IsEnabled);
-        DisableSelectedCommand = new RelayCommand(async p => await SetDeviceAsync(p as DeviceModel, false),
-            p => p is DeviceModel d && !d.IsBusy && d.IsEnabled && !d.IsProtected);
-        EnableCategoryCommand = new RelayCommand(async _ => await SetCategoryAsync(true),
-            _ => !IsRefreshing);
-        DisableCategoryCommand = new RelayCommand(async _ => await SetCategoryAsync(false),
-            _ => !IsRefreshing);
-        ToggleProtectedCommand = new RelayCommand(_ =>
-        {
-            ShowProtectedDevices = !ShowProtectedDevices;
-        });
-        ToggleThemeCommand = new RelayCommand(_ =>
-        {
-            IsDarkMode = !IsDarkMode;
-            ApplyTheme();
-        });
+        RefreshCommand = new AsyncRelayCommand(_ => RefreshAsync(),
+            _ => !_isRefreshing && _operations == 0, OnCommandError);
+        ToggleDeviceCommand = new AsyncRelayCommand(p => ToggleDeviceAsync(p as DeviceModel),
+            null, OnCommandError);
+        ToggleCategoryCommand = new AsyncRelayCommand(p => ToggleCategoryAsync(p as CategoryRow),
+            null, OnCommandError);
+        ToggleProtectedCommand = new RelayCommand(_ => ShowProtectedDevices = !ShowProtectedDevices);
+        ToggleThemeCommand = new RelayCommand(_ => ToggleTheme());
+        ToggleExpandAllCommand = new RelayCommand(_ => ToggleExpandAll());
+
+        ThemeService.ThemeChanged += OnThemeChanged;
 
         _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
         _refreshTimer.Tick += async (_, _) =>
         {
             _refreshTimer.Stop();
-            await RefreshAsync();
+            if (_operations == 0)
+                await RefreshAsync();
         };
 
         _monitor.DevicesChanged += (_, _) =>
-        {
-            Application.Current.Dispatcher.Invoke(() =>
+            Application.Current?.Dispatcher.BeginInvoke(new Action(() =>
             {
+                // Debounce: a single plug-in raises several events.
                 _refreshTimer.Stop();
                 _refreshTimer.Start();
-            });
-        };
+            }));
 
         try
         {
@@ -85,23 +93,36 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Device monitoring unavailable: {ex.Message}";
+            StatusMessage = $"Live device monitoring unavailable: {ex.Message}";
         }
 
         _ = RefreshAsync();
     }
 
-    public bool IsRefreshing
+    // ------------------------------------------------------------------
+    // Bindable state
+    // ------------------------------------------------------------------
+
+    public string SearchText
     {
-        get => _isRefreshing;
-        private set
+        get => _searchText;
+        set
         {
-            if (Set(ref _isRefreshing, value))
-            {
-                RefreshCommand.RaiseCanExecuteChanged();
-                EnableCategoryCommand.RaiseCanExecuteChanged();
-                DisableCategoryCommand.RaiseCanExecuteChanged();
-            }
+            if (!Set(ref _searchText, value)) return;
+            RebuildRows();
+            if (!IsWorking) UpdateSummaryStatus();
+        }
+    }
+
+    /// <summary>"All", "Enabled" or "Disabled".</summary>
+    public string StatusFilter
+    {
+        get => _statusFilter;
+        set
+        {
+            if (!Set(ref _statusFilter, value)) return;
+            RebuildRows();
+            if (!IsWorking) UpdateSummaryStatus();
         }
     }
 
@@ -110,39 +131,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         get => _showProtectedDevices;
         set
         {
-            if (Set(ref _showProtectedDevices, value))
-            {
-                FilteredDevices.Refresh();
-                OnPropertyChanged(nameof(ProtectedButtonText));
-            }
+            if (!Set(ref _showProtectedDevices, value)) return;
+            _settings.ShowProtectedDevices = value;
+            SettingsService.Save(_settings);
+            RebuildRows();
+            if (!IsWorking) UpdateSummaryStatus();
         }
-    }
-
-    public string ProtectedButtonText =>
-        ShowProtectedDevices ? "Hide protected" : $"Show protected ({ProtectedCount})";
-
-    public bool IsDarkMode
-    {
-        get => _isDarkMode;
-        private set
-        {
-            if (Set(ref _isDarkMode, value))
-                OnPropertyChanged(nameof(ThemeButtonText));
-        }
-    }
-
-    public string ThemeButtonText => IsDarkMode ? "Light mode" : "Dark mode";
-
-    public string SearchText
-    {
-        get => _searchText;
-        set { if (Set(ref _searchText, value)) FilteredDevices.Refresh(); }
-    }
-
-    public string SelectedCategory
-    {
-        get => _selectedCategory;
-        set { if (Set(ref _selectedCategory, value)) FilteredDevices.Refresh(); }
     }
 
     public string StatusMessage
@@ -151,81 +145,54 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         private set => Set(ref _statusMessage, value);
     }
 
-    public DeviceModel? SelectedDevice
-    {
-        get => _selectedDevice;
-        set
-        {
-            if (Set(ref _selectedDevice, value))
-            {
-                EnableSelectedCommand.RaiseCanExecuteChanged();
-                DisableSelectedCommand.RaiseCanExecuteChanged();
-            }
-        }
-    }
+    public bool IsWorking => _isRefreshing || _operations > 0;
 
-    public int DeviceCount => Devices.Count;
-    public int PresentCount => Devices.Count(d => d.IsPresent);
-    public int ProtectedCount => Devices.Count(d => d.IsProtected);
+    public bool HasNoResults => Rows.Count == 0;
 
-    private bool FilterDevice(object item)
-    {
-        if (item is not DeviceModel device || !device.IsPresent) return false;
+    public string EmptyText => _isRefreshing && _all.Count == 0
+        ? "Scanning devices\u2026"
+        : "No devices match your search or filters.";
 
-        bool categoryMatch = SelectedCategory == "All" ||
-            string.Equals(device.Category, SelectedCategory, StringComparison.OrdinalIgnoreCase);
+    public string ExpandAllText => _headers.Values.Any(h => !h.IsExpanded) ? "Expand all" : "Collapse all";
 
-        string search = SearchText.Trim();
-        bool searchMatch = search.Length == 0 ||
-            device.DisplayName.Contains(search, StringComparison.OrdinalIgnoreCase) ||
-            device.Name.Contains(search, StringComparison.OrdinalIgnoreCase) ||
-            device.Manufacturer.Contains(search, StringComparison.OrdinalIgnoreCase) ||
-            device.DeviceId.Contains(search, StringComparison.OrdinalIgnoreCase) ||
-            device.DeviceClass.Contains(search, StringComparison.OrdinalIgnoreCase);
+    public bool IsDarkMode => ThemeService.IsDark;
+    public string ThemeGlyph => ThemeService.IsDark ? "\uE706" : "\uE708"; // sun : moon
+    public string ThemeToolTip => ThemeService.IsDark ? "Switch to light mode" : "Switch to dark mode";
 
-        return categoryMatch && searchMatch &&
-               (ShowProtectedDevices || !device.IsProtected);
-    }
+    public int TotalCount => _all.Count;
+    public int EnabledCount => _all.Count(d => d.IsEnabled);
+    public int DisabledCount => _all.Count(d => !d.IsEnabled);
+    public int ProtectedCount => _all.Count(d => d.IsProtected);
+
+    // ------------------------------------------------------------------
+    // Scanning
+    // ------------------------------------------------------------------
 
     public async Task RefreshAsync()
     {
-        if (IsRefreshing) return;
+        if (_isRefreshing)
+        {
+            _refreshPending = true; // run once more when the current scan finishes
+            return;
+        }
 
-        IsRefreshing = true;
-        StatusMessage = "Scanning Plug and Play devices...";
+        _isRefreshing = true;
+        NotifyWorkingChanged();
 
         try
         {
-            var discovered = await _discovery.GetDevicesAsync();
-
-            // Keep collection mutations on the WPF UI thread.
-            var existing = Devices.ToDictionary(d => d.DeviceId,
-                StringComparer.OrdinalIgnoreCase);
-
-            Devices.Clear();
-            foreach (var fresh in discovered)
+            do
             {
-                // Reuse objects where possible so selection and bindings remain stable.
-                if (existing.TryGetValue(fresh.DeviceId, out var old))
-                {
-                    old.IsEnabled = fresh.IsEnabled;
-                    old.IsPresent = fresh.IsPresent;
-                    old.DisplayName = fresh.DisplayName;
-                    old.ConfigManagerErrorCode = fresh.ConfigManagerErrorCode;
-                    Devices.Add(old);
-                }
-                else
-                {
-                    Devices.Add(fresh);
-                }
-            }
+                _refreshPending = false;
+                StatusMessage = "Scanning Plug and Play devices\u2026";
 
-            FilteredDevices.Refresh();
-            OnPropertyChanged(nameof(DeviceCount));
-            OnPropertyChanged(nameof(PresentCount));
-            OnPropertyChanged(nameof(ProtectedCount));
-            OnPropertyChanged(nameof(ProtectedButtonText));
-            StatusMessage = $"Showing {FilteredDevices.Cast<DeviceModel>().Count()} of {Devices.Count} connected devices.";
+                var discovered = await _discovery.GetDevicesAsync();
+                MergeDevices(discovered);
+                RebuildRows();
+            }
+            while (_refreshPending);
+
+            UpdateSummaryStatus();
         }
         catch (Exception ex)
         {
@@ -233,173 +200,372 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
         finally
         {
-            IsRefreshing = false;
-            EnableSelectedCommand.RaiseCanExecuteChanged();
-            DisableSelectedCommand.RaiseCanExecuteChanged();
+            _isRefreshing = false;
+            NotifyWorkingChanged();
         }
     }
 
-    private async Task SetDeviceAsync(DeviceModel? device, bool enable)
+    /// <summary>Reuses existing DeviceModel objects so rows keep their identity (no flicker, no lost scroll).</summary>
+    private void MergeDevices(List<DeviceModel> discovered)
     {
-        if (device is null || device.IsBusy) return;
+        var next = new List<DeviceModel>(discovered.Count);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        if (!enable && device.IsProtected)
+        foreach (var fresh in discovered)
         {
-            MessageBox.Show(device.ProtectionReason, "Protected device",
-                MessageBoxButton.OK, MessageBoxImage.Warning);
-            return;
-        }
+            seen.Add(fresh.DeviceId);
 
-        string action = enable ? "enable" : "disable";
-        var answer = MessageBox.Show(
-            $"Are you sure you want to {action} this device?\n\n{device.Name}\n{device.DeviceId}",
-            $"{(enable ? "Enable" : "Disable")} device",
-            MessageBoxButton.YesNo,
-            enable ? MessageBoxImage.Question : MessageBoxImage.Warning);
-
-        if (answer != MessageBoxResult.Yes) return;
-
-        device.IsBusy = true;
-        try
-        {
-            StatusMessage = $"{(enable ? "Enabling" : "Disabling")} {device.Name}...";
-            var result = await _control.SetDeviceStateAsync(device.DeviceId, enable);
-
-            if (!result.Success)
+            if (_byId.TryGetValue(fresh.DeviceId, out var existing))
             {
-                MessageBox.Show(
-                    $"{result.Message}\n\n{result.StandardError}\n{result.StandardOutput}",
-                    "Device operation failed", MessageBoxButton.OK, MessageBoxImage.Error);
+                existing.IsEnabled = fresh.IsEnabled;
+                existing.IsPresent = fresh.IsPresent;
+                existing.DisplayName = fresh.DisplayName;
+                existing.ConfigManagerErrorCode = fresh.ConfigManagerErrorCode;
+                next.Add(existing);
             }
             else
             {
-                StatusMessage = result.Message;
+                _byId[fresh.DeviceId] = fresh;
+                next.Add(fresh);
+            }
+        }
+
+        foreach (var gone in _byId.Keys.Where(k => !seen.Contains(k)).ToList())
+            _byId.Remove(gone);
+
+        _all = next;
+    }
+
+    // ------------------------------------------------------------------
+    // Building the visible list
+    // ------------------------------------------------------------------
+
+    private bool Matches(DeviceModel d, string search)
+    {
+        if (!d.IsPresent) return false;
+        if (!ShowProtectedDevices && d.IsProtected) return false;
+        if (StatusFilter == "Enabled" && !d.IsEnabled) return false;
+        if (StatusFilter == "Disabled" && d.IsEnabled) return false;
+
+        if (search.Length == 0) return true;
+
+        return d.DisplayName.Contains(search, StringComparison.OrdinalIgnoreCase)
+            || d.Name.Contains(search, StringComparison.OrdinalIgnoreCase)
+            || d.Manufacturer.Contains(search, StringComparison.OrdinalIgnoreCase)
+            || d.DeviceId.Contains(search, StringComparison.OrdinalIgnoreCase)
+            || d.DeviceClass.Contains(search, StringComparison.OrdinalIgnoreCase)
+            || d.Category.Contains(search, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int CategoryIndex(string name)
+    {
+        int index = Array.FindIndex(CategoryOrder, c => c.Equals(name, StringComparison.OrdinalIgnoreCase));
+        return index < 0 ? int.MaxValue : index;
+    }
+
+    private CategoryRow GetHeader(string category)
+    {
+        if (_headers.TryGetValue(category, out var header))
+            return header;
+
+        header = new CategoryRow(category);
+        header.ExpandedChanged += OnHeaderExpandedChanged;
+        _headers[category] = header;
+        return header;
+    }
+
+    private void RebuildRows()
+    {
+        string search = SearchText.Trim();
+        var visible = _all.Where(d => Matches(d, search)).ToList();
+        _visibleCount = visible.Count;
+
+        var target = new List<object>(visible.Count + 16);
+
+        foreach (var group in visible
+                     .GroupBy(d => d.Category)
+                     .OrderBy(g => CategoryIndex(g.Key))
+                     .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            var devices = group
+                .OrderBy(d => d.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+                .ToList();
+
+            var header = GetHeader(group.Key);
+            header.Update(devices);
+
+            target.Add(header);
+            if (header.IsExpanded)
+                target.AddRange(devices);
+        }
+
+        SyncRows(target);
+        NotifyListChanged();
+    }
+
+    /// <summary>
+    /// Makes Rows equal to <paramref name="target"/> using the fewest collection operations,
+    /// so the ListBox keeps its scroll position when a device appears or disappears.
+    /// </summary>
+    private void SyncRows(List<object> target)
+    {
+        for (int i = 0; i < target.Count; i++)
+        {
+            if (i < Rows.Count && ReferenceEquals(Rows[i], target[i]))
+                continue;
+
+            int existing = -1;
+            for (int j = i + 1; j < Rows.Count; j++)
+            {
+                if (ReferenceEquals(Rows[j], target[i])) { existing = j; break; }
             }
 
-            await Task.Delay(500);
-            await RefreshAsync();
+            if (existing >= 0)
+                Rows.Move(existing, i);
+            else
+                Rows.Insert(i, target[i]);
+        }
+
+        while (Rows.Count > target.Count)
+            Rows.RemoveAt(Rows.Count - 1);
+    }
+
+    /// <summary>Re-evaluates every visible category header (counts and switch state).</summary>
+    private void RefreshHeaders()
+    {
+        foreach (var header in Rows.OfType<CategoryRow>())
+            header.Recompute();
+
+        OnPropertyChanged(nameof(EnabledCount));
+        OnPropertyChanged(nameof(DisabledCount));
+    }
+
+    private void OnHeaderExpandedChanged(object? sender, EventArgs e)
+    {
+        OnPropertyChanged(nameof(ExpandAllText));
+        if (!_suppressRebuild)
+            RebuildRows();
+    }
+
+    private void ToggleExpandAll()
+    {
+        bool expand = _headers.Values.Any(h => !h.IsExpanded);
+
+        _suppressRebuild = true;
+        try
+        {
+            foreach (var header in _headers.Values)
+                header.IsExpanded = expand;
         }
         finally
         {
-            device.IsBusy = false;
-            EnableSelectedCommand.RaiseCanExecuteChanged();
-            DisableSelectedCommand.RaiseCanExecuteChanged();
+            _suppressRebuild = false;
         }
+
+        RebuildRows();
+        OnPropertyChanged(nameof(ExpandAllText));
     }
 
-    private async Task SetCategoryAsync(bool enable)
+    private void UpdateSummaryStatus()
     {
-        if (SelectedCategory == "All")
+        string text = $"Showing {_visibleCount} of {_all.Count} connected devices";
+
+        if (!ShowProtectedDevices)
         {
-            MessageBox.Show("Choose a specific category before running a category-wide operation.",
-                "Select a category", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
+            int hidden = _all.Count(d => d.IsProtected);
+            if (hidden > 0)
+                text += $"  \u00B7  {hidden} protected hidden";
         }
 
-        var candidates = Devices
-            .Where(d => d.Category == SelectedCategory && d.IsPresent && !d.IsBusy)
+        StatusMessage = text + ".";
+    }
+
+    private void NotifyListChanged()
+    {
+        OnPropertyChanged(nameof(HasNoResults));
+        OnPropertyChanged(nameof(EmptyText));
+        OnPropertyChanged(nameof(ExpandAllText));
+        OnPropertyChanged(nameof(TotalCount));
+        OnPropertyChanged(nameof(EnabledCount));
+        OnPropertyChanged(nameof(DisabledCount));
+        OnPropertyChanged(nameof(ProtectedCount));
+    }
+
+    private void NotifyWorkingChanged()
+    {
+        OnPropertyChanged(nameof(IsWorking));
+        OnPropertyChanged(nameof(EmptyText));
+        CommandManager.InvalidateRequerySuggested();
+    }
+
+    // ------------------------------------------------------------------
+    // Enable / disable
+    // ------------------------------------------------------------------
+
+    private async Task ToggleDeviceAsync(DeviceModel? device)
+    {
+        if (device is null || device.IsBusy) return;
+
+        bool enable = !device.IsEnabled;
+
+        if (!enable)
+        {
+            string message = $"\u201C{device.DisplayName}\u201D will be disabled. You can enable it again at any time.";
+            if (device.IsProtected)
+                message += $"\n\n\u26A0 Protected device: {device.ProtectionReason}";
+
+            bool confirmed = _dialogs.Confirm(
+                device.IsProtected ? "Disable protected device?" : "Disable device?",
+                message,
+                device.IsProtected ? "Disable anyway" : "Disable",
+                destructive: true,
+                details: device.DeviceId);
+
+            if (!confirmed) return;
+        }
+
+        await ApplyAsync(new List<DeviceModel> { device }, enable, skippedProtected: 0);
+    }
+
+    private async Task ToggleCategoryAsync(CategoryRow? header)
+    {
+        if (header is null) return;
+
+        bool enable = header.WillEnable;
+
+        var candidates = header.Devices
+            .Where(d => !d.IsBusy)
             .Where(d => enable ? !d.IsEnabled : d.IsEnabled)
-            .Where(d => enable || !d.IsProtected)
             .ToList();
 
         if (candidates.Count == 0)
         {
-            MessageBox.Show("There are no eligible devices in this category.",
-                "Nothing to do", MessageBoxButton.OK, MessageBoxImage.Information);
+            _dialogs.Info("Nothing to do", $"There are no eligible devices in \u201C{header.Name}\u201D.");
             return;
         }
 
-        int skipped = Devices.Count(d => d.Category == SelectedCategory &&
-                                         d.IsPresent && !enable && d.IsEnabled && d.IsProtected);
+        // Only devices currently shown are affected, so protected devices are included
+        // only when "Show protected" is on. Warn clearly when they are part of the batch.
+        int protectedInBatch = enable ? 0 : candidates.Count(d => d.IsProtected);
 
-        string operation = enable ? "enable" : "disable";
-        var answer = MessageBox.Show(
-            $"This will {operation} {candidates.Count} device(s) in '{SelectedCategory}'.\n" +
-            (skipped > 0 ? $"{skipped} protected device(s) will be skipped.\n" : "") +
-            "\nContinue?",
-            $"Category {operation}",
-            MessageBoxButton.YesNo,
-            enable ? MessageBoxImage.Question : MessageBoxImage.Warning);
+        string verb = enable ? "Enable" : "Disable";
+        string message = $"{verb} {candidates.Count} {(candidates.Count == 1 ? "device" : "devices")} in \u201C{header.Name}\u201D?";
+        if (protectedInBatch > 0)
+            message += $"\n\n\u26A0 {protectedInBatch} of these {(protectedInBatch == 1 ? "is a protected device" : "are protected devices")}. " +
+                       "Disabling them may disconnect input, storage, display or network access.";
 
-        if (answer != MessageBoxResult.Yes) return;
+        string details = string.Join(Environment.NewLine, candidates.Select(d => "\u2022 " + d.DisplayName + (d.IsProtected ? "  (protected)" : "")));
 
-        IsRefreshing = true;
-        int succeeded = 0;
-        int failed = 0;
+        if (!_dialogs.Confirm($"{verb} all in {header.Name}?", message, verb, destructive: !enable, details: details))
+            return;
+
+        await ApplyAsync(candidates, enable, skippedProtected: 0);
+    }
+
+    /// <summary>Runs pnputil for each device in turn, then rescans and reports the outcome.</summary>
+    private async Task ApplyAsync(IReadOnlyList<DeviceModel> devices, bool enable, int skippedProtected)
+    {
+        _operations++;
+        NotifyWorkingChanged();
+
+        int succeeded = 0, failed = 0, restartNeeded = 0;
+        var errors = new StringBuilder();
 
         try
         {
-            foreach (var device in candidates)
+            foreach (var device in devices)
             {
                 device.IsBusy = true;
+                RefreshHeaders();
+                StatusMessage = $"{(enable ? "Enabling" : "Disabling")} {device.DisplayName}\u2026";
+
                 var result = await _control.SetDeviceStateAsync(device.DeviceId, enable);
-                if (result.Success) succeeded++; else failed++;
                 device.IsBusy = false;
+
+                if (result.Success)
+                {
+                    succeeded++;
+                    if (result.RestartRequired) restartNeeded++;
+                }
+                else
+                {
+                    failed++;
+                    errors.AppendLine($"{device.DisplayName}");
+                    errors.AppendLine($"  {result.Message}");
+
+                    string output = (result.StandardError + Environment.NewLine + result.StandardOutput).Trim();
+                    if (output.Length > 0)
+                        errors.AppendLine("  " + output.Replace(Environment.NewLine, Environment.NewLine + "  "));
+
+                    errors.AppendLine();
+                }
             }
 
-            // Release the category-operation guard before asking the normal
-            // refresh pipeline to run; RefreshAsync intentionally ignores
-            // overlapping refresh requests while IsRefreshing is true.
-            IsRefreshing = false;
-            await RefreshAsync();
-            StatusMessage = $"Category operation completed: {succeeded} succeeded, {failed} failed, {skipped} protected skipped.";
-            MessageBox.Show(StatusMessage, "Category operation",
-                MessageBoxButton.OK, failed == 0 ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            // Give Windows a moment to apply the change before reading the state back.
+            await Task.Delay(500);
         }
         finally
         {
-            foreach (var device in candidates) device.IsBusy = false;
-            IsRefreshing = false;
-            EnableCategoryCommand.RaiseCanExecuteChanged();
-            DisableCategoryCommand.RaiseCanExecuteChanged();
+            foreach (var device in devices) device.IsBusy = false;
+            _operations--;
+            NotifyWorkingChanged();
+        }
+
+        await RefreshAsync();
+
+        string verb = enable ? "enabled" : "disabled";
+        var summary = new StringBuilder();
+
+        if (devices.Count == 1 && failed == 0)
+            summary.Append($"{devices[0].DisplayName} {verb}.");
+        else
+            summary.Append($"{succeeded} {verb}, {failed} failed");
+
+        if (skippedProtected > 0) summary.Append($", {skippedProtected} protected skipped");
+        if (restartNeeded > 0) summary.Append(" \u00B7 restart required to finish");
+
+        StatusMessage = summary.ToString().TrimEnd('.') + ".";
+
+        if (failed > 0)
+        {
+            _dialogs.Error(
+                "Some operations failed",
+                $"{failed} of {devices.Count} {(devices.Count == 1 ? "operation" : "operations")} did not complete. " +
+                "The device may be in use, controlled by a parent device, or not support being switched.",
+                errors.ToString().Trim());
+        }
+        else if (restartNeeded > 0)
+        {
+            _dialogs.Info("Restart required", "Windows needs to restart to finish applying the change.");
         }
     }
 
-    private void ApplyTheme()
+    // ------------------------------------------------------------------
+    // Theme
+    // ------------------------------------------------------------------
+
+    private void ToggleTheme()
     {
-        var resources = Application.Current.Resources;
-        string[] keys =
-        {
-            "AppBackgroundBrush", "SurfaceBrush", "TextBrush", "MutedBrush",
-            "BorderBrush", "HeaderBrush", "AccentBrush", "AccentForegroundBrush",
-            "SuccessBackgroundBrush", "SuccessForegroundBrush", "DangerBackgroundBrush",
-            "DangerForegroundBrush", "StatusBackgroundBrush", "StatusForegroundBrush",
-            "AlternateRowBrush"
-        };
+        bool dark = !ThemeService.IsDark;
+        ThemeService.Apply(dark);
 
-        string[] light =
-        {
-            "#F4F6FA", "#FFFFFF", "#172033", "#64748B", "#E2E8F0",
-            "#EEF2F7", "#2563EB", "#FFFFFF", "#DCFCE7", "#166534",
-            "#FEE2E2", "#991B1B", "#E8EDF5", "#334155", "#F8FAFC"
-        };
-        string[] dark =
-        {
-            "#111827", "#1F2937", "#F3F4F6", "#A7B0C0", "#374151",
-            "#273449", "#3B82F6", "#FFFFFF", "#123B2A", "#86EFAC",
-            "#451F26", "#FCA5A5", "#273449", "#D1D5DB", "#243244"
-        };
-
-        var palette = IsDarkMode ? dark : light;
-        for (int i = 0; i < keys.Length; i++)
-            resources[keys[i]] = new System.Windows.Media.SolidColorBrush(
-                (System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(palette[i]));
+        _settings.Theme = dark ? "Dark" : "Light";
+        SettingsService.Save(_settings);
     }
 
-    private bool Set<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
+    private void OnThemeChanged(object? sender, EventArgs e)
     {
-        if (EqualityComparer<T>.Default.Equals(field, value)) return false;
-        field = value;
-        OnPropertyChanged(propertyName);
-        return true;
+        OnPropertyChanged(nameof(IsDarkMode));
+        OnPropertyChanged(nameof(ThemeGlyph));
+        OnPropertyChanged(nameof(ThemeToolTip));
     }
 
-    public event PropertyChangedEventHandler? PropertyChanged;
-    private void OnPropertyChanged([CallerMemberName] string? name = null) =>
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    private void OnCommandError(Exception ex) =>
+        _dialogs.Error("Something went wrong", ex.Message, ex.ToString());
 
     public void Dispose()
     {
+        ThemeService.ThemeChanged -= OnThemeChanged;
         _refreshTimer.Stop();
         _monitor.Dispose();
     }

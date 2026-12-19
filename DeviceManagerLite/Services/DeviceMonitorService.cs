@@ -23,6 +23,7 @@ public sealed class DeviceMonitorService : IDisposable
 
     private void OnEventArrived(object sender, EventArrivedEventArgs e)
     {
+        // Raised on a WMI worker thread - subscribers must marshal to the UI thread.
         DevicesChanged?.Invoke(this, EventArgs.Empty);
     }
 
@@ -32,7 +33,7 @@ public sealed class DeviceMonitorService : IDisposable
             return;
 
         _watcher.EventArrived -= OnEventArrived;
-        try { _watcher.Stop(); } catch { }
+        try { _watcher.Stop(); } catch { /* ignore */ }
         _watcher.Dispose();
         _watcher = null;
     }

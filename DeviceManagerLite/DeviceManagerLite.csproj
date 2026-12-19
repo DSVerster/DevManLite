@@ -9,6 +9,12 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <RootNamespace>DeviceManagerLite</RootNamespace>
     <AssemblyName>DeviceManagerLite</AssemblyName>
+
+    <!-- Version shown in file properties. publish.ps1 overrides it with -p:Version=x.y.z -->
+    <Version>1.0.0</Version>
+    <Product>Device Manager Lite</Product>
+    <Description>Lightweight Windows utility to enable or disable Plug and Play devices.</Description>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
 
   <ItemGroup>

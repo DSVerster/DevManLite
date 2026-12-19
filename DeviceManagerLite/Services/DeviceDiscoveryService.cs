@@ -14,9 +14,10 @@ public sealed class DeviceDiscoveryService
     {
         var devices = new List<DeviceModel>();
 
-        // Enumerate PnP devices, then keep only devices currently present.
+        // Ask WMI only for the columns we use - "SELECT *" is noticeably slower.
         using var searcher = new ManagementObjectSearcher(
-            "SELECT * FROM Win32_PnPEntity");
+            "SELECT DeviceID, Name, Description, PNPClass, Manufacturer, " +
+            "ConfigManagerErrorCode, Present FROM Win32_PnPEntity");
 
         using var results = searcher.Get();
 
@@ -30,13 +31,17 @@ public sealed class DeviceDiscoveryService
                 if (string.IsNullOrWhiteSpace(id))
                     continue;
 
-                string name = item["Name"]?.ToString() ?? "Unknown device";
-                string pnpClass = item["PNPClass"]?.ToString() ?? "Unknown";
-                string manufacturer = item["Manufacturer"]?.ToString() ?? "Unknown";
-                uint errorCode = ToUInt32(item["ConfigManagerErrorCode"]);
+                // Only devices that are currently present (hides disconnected "phantom" entries).
                 bool present = ToBoolean(item["Present"]);
                 if (!present)
                     continue;
+
+                string name = item["Name"]?.ToString()
+                              ?? item["Description"]?.ToString()
+                              ?? "Unknown device";
+                string pnpClass = item["PNPClass"]?.ToString() ?? "Unknown";
+                string manufacturer = item["Manufacturer"]?.ToString() ?? "Unknown";
+                uint errorCode = ToUInt32(item["ConfigManagerErrorCode"]);
 
                 var protection = DeviceSafetyPolicy.GetProtection(id, pnpClass, name);
 
@@ -49,7 +54,7 @@ public sealed class DeviceDiscoveryService
                     Manufacturer = manufacturer,
                     Category = Categorize(id, pnpClass, name),
                     IsPresent = present,
-                    IsEnabled = errorCode != 22,
+                    IsEnabled = errorCode != 22, // 22 = CM_PROB_DISABLED
                     ConfigManagerErrorCode = errorCode,
                     IsProtected = protection.Protected,
                     ProtectionReason = protection.Reason
@@ -84,10 +89,7 @@ public sealed class DeviceDiscoveryService
             monitor.DisplayName = $"{monitor.Name} (Monitor {monitorNumber})";
         }
 
-        return uniqueDevices
-            .OrderBy(d => d.Category)
-            .ThenBy(d => d.DisplayName)
-            .ToList();
+        return uniqueDevices;
     }
 
     private static uint ToUInt32(object? value)

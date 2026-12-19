@@ -1,17 +1,19 @@
 using System.Windows;
+using DeviceManagerLite.Infrastructure;
+using DeviceManagerLite.Services;
 using DeviceManagerLite.ViewModels;
 
 namespace DeviceManagerLite;
 
 public partial class MainWindow : Window
 {
-    private readonly MainViewModel _viewModel;
-
-    public MainWindow()
+    public MainWindow(AppSettings settings)
     {
         InitializeComponent();
-        _viewModel = new MainViewModel();
-        DataContext = _viewModel;
-        Closed += (_, _) => _viewModel.Dispose();
+        TitleBarTheme.Attach(this);
+
+        var viewModel = new MainViewModel(new DialogService(), settings);
+        DataContext = viewModel;
+        Closed += (_, _) => viewModel.Dispose();
     }
 }

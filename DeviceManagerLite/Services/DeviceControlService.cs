@@ -3,10 +3,18 @@ using System.Diagnostics;
 namespace DeviceManagerLite.Services;
 
 public sealed record DeviceOperationResult(
-    bool Success, string Message, int ExitCode, string StandardOutput, string StandardError);
+    bool Success,
+    string Message,
+    int ExitCode,
+    string StandardOutput,
+    string StandardError,
+    bool RestartRequired = false);
 
 public sealed class DeviceControlService
 {
+    // pnputil returns this when the operation worked but Windows needs a restart to finish it.
+    private const int ErrorSuccessRebootRequired = 3010;
+
     public async Task<DeviceOperationResult> SetDeviceStateAsync(
         string deviceId, bool enable, CancellationToken cancellationToken = default)
     {
@@ -43,12 +51,18 @@ public sealed class DeviceControlService
             string stdout = await stdoutTask;
             string stderr = await stderrTask;
 
-            bool success = process.ExitCode == 0;
-            string message = success
-                ? $"pnputil accepted the {(enable ? "enable" : "disable")} request."
-                : $"pnputil failed with exit code {process.ExitCode}.";
+            int code = process.ExitCode;
+            bool restart = code == ErrorSuccessRebootRequired;
+            bool success = code == 0 || restart;
+            string verb = enable ? "enable" : "disable";
 
-            return new(success, message, process.ExitCode, stdout, stderr);
+            string message = !success
+                ? $"pnputil failed with exit code {code}."
+                : restart
+                    ? $"The {verb} request succeeded, but Windows needs a restart to finish it."
+                    : $"pnputil accepted the {verb} request.";
+
+            return new(success, message, code, stdout, stderr, restart);
         }
         catch (OperationCanceledException)
         {

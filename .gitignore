@@ -1,31 +1,44 @@
-# Build output
-[Bb]in/
-[Oo]bj/
-[Dd]ebug/
-[Rr]elease/
-x64/
-x86/
-[Aa]rm/
-[Aa]rm64/
-out/
+# =====================================================================
+# Device Manager Lite - .gitignore
+#
+# Rule of thumb: ignore only things that are GENERATED or MACHINE-LOCAL.
+# Everything needed to build from a fresh clone on another PC stays tracked:
+#   *.sln, *.csproj, *.xaml, *.cs, app.manifest, Themes/, Views/, README.md,
+#   publish.ps1 and Properties/launchSettings.json
+# =====================================================================
 
-# Visual Studio
+# --- Build output (generated; rebuilt by `dotnet build`) ---------------
+# Matches the bin/ and obj/ folders of any project in the solution.
+# (Debug/Release live inside those, so they do not need their own rules -
+#  bare "Debug/" or "Release/" rules would also hide real source folders.)
+**/bin/
+**/obj/
+
+# --- Release artifacts produced by publish.ps1 --------------------------
+/artifacts/
+/publish/
+
+# --- Visual Studio / Rider / other IDE state (machine-local) -----------
 .vs/
 *.user
 *.suo
 *.userosscache
 *.sln.docstates
-
-# Rider / other IDEs
 .idea/
-*.sln.iml
+*.DotSettings.user
 
-# NuGet
+# --- NuGet (restored automatically from the .csproj) -------------------
 *.nupkg
 *.snupkg
-packages/
+**/packages/
 
-# Logs and temporary files
+# --- Logs, test output, temp files -------------------------------------
 *.log
+*.binlog
 *.tmp
-*.cache
+TestResults/
+
+# --- OS junk -----------------------------------------------------------
+Thumbs.db
+Desktop.ini
+.DS_Store
